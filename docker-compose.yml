@@ -1,0 +1,239 @@
+name: omd-oidc
+
+# ============================================================================
+# OIDC IN 60 SECONDS (read this before touching any AUTH/OIDC variable)
+#
+# Players:
+#   - Keycloak  = the Identity Provider (IdP). It knows the users and their
+#     passwords. Nobody else ever sees a password.
+#   - OpenMetadata = the "client" application. It never checks passwords;
+#     it only checks *tokens* that Keycloak signed.
+#
+# Login flow (authorization code flow, "confidential client"):
+#   1. Browser opens OpenMetadata -> gets redirected to Keycloak's login page.
+#   2. User types username/password INTO KEYCLOAK (never into OpenMetadata).
+#   3. Keycloak redirects the browser back to OpenMetadata's /callback with a
+#      one-time CODE.
+#   4. OpenMetadata's BACKEND exchanges that code for tokens, authenticating
+#      itself with the CLIENT SECRET (that's what "confidential" means — a
+#      server-side secret the browser never sees).
+#   5. Keycloak returns an id_token: a signed JWT saying "this is
+#      alice@example.com, issued by me". OpenMetadata verifies the signature
+#      and trusts the identity. No password ever touched OpenMetadata.
+#
+# The three URLs that must agree (the #1 source of broken setups):
+#   - "issuer" (iss claim): every token says who minted it, e.g.
+#     http://localhost:8080/realms/omd. OpenMetadata compares this string
+#     BYTE FOR BYTE against AUTHENTICATION_AUTHORITY. localhost vs keycloak
+#     vs 127.0.0.1 are DIFFERENT strings -> token rejected.
+#   - "discovery" URL: <issuer>/.well-known/openid-configuration — a JSON
+#     phonebook Keycloak publishes listing all its endpoints. Open it in a
+#     browser, it's instructive.
+#   - "JWKS" URL: Keycloak's *public* signing keys. OpenMetadata fetches
+#     these to verify token signatures offline. Public keys only — nothing
+#     secret travels here.
+#
+# id_token vs access_token: both come back from the exchange. OpenMetadata
+# authenticates users with the ID TOKEN (who you are), not the access token
+# (what you may call). The smoke test therefore grabs .id_token.
+# ============================================================================
+
+# Shared env for execute-migrate-all and openmetadata-server.
+x-om-env: &om-env
+  OPENMETADATA_CLUSTER_NAME: openmetadata
+  SERVER_PORT: "8585"
+  SERVER_ADMIN_PORT: "8586"
+  LOG_LEVEL: ${OM_LOG_LEVEL:-INFO}
+  OPENMETADATA_HEAP_OPTS: ${OPENMETADATA_HEAP_OPTS:--Xmx1G -Xms1G}
+
+  # Database
+  DB_DRIVER_CLASS: com.mysql.cj.jdbc.Driver
+  DB_SCHEME: mysql
+  DB_PARAMS: allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC
+  DB_USER: ${OM_DB_USER:-openmetadata_user}
+  DB_USER_PASSWORD: ${OM_DB_PASSWORD:-openmetadata_password}
+  DB_HOST: mysql
+  DB_PORT: "3306"
+  OM_DATABASE: openmetadata_db
+
+  # Search
+  SEARCH_TYPE: elasticsearch
+  ELASTICSEARCH_HOST: elasticsearch
+  ELASTICSEARCH_PORT: "9200"
+  ELASTICSEARCH_SCHEME: http
+
+  # --- Authentication: JWT filter side (validates bearer tokens on the API) ---
+  # One hostname everywhere: localhost. The OM server container shares the
+  # keycloak container's network namespace (network_mode below), so
+  # localhost:8080 is Keycloak from inside OM exactly as it is from the
+  # browser — the `iss` claim matches without any /etc/hosts entry.
+  AUTHENTICATION_PROVIDER: custom-oidc
+  CUSTOM_OIDC_AUTHENTICATION_PROVIDER_NAME: KeyCloak
+  # "confidential" = OpenMetadata holds a client secret and does the token
+  # exchange server-side. The alternative ("public") does it in the browser
+  # and needs no secret — but confidential is what real deployments use.
+  AUTHENTICATION_CLIENT_TYPE: confidential
+  AUTHENTICATION_RESPONSE_TYPE: id_token
+  # The ISSUER. Must equal the `iss` claim inside the tokens byte-for-byte.
+  # It is the realm ROOT — NOT the /protocol/openid-connect/auth path.
+  AUTHENTICATION_AUTHORITY: http://localhost:8080/realms/omd
+  # Must match a client with this clientId in keycloak/realm-export.json.
+  AUTHENTICATION_CLIENT_ID: open-metadata
+  # Where Keycloak sends the browser back after login. Must be listed in the
+  # client's redirectUris in the realm export, char-for-char.
+  AUTHENTICATION_CALLBACK_URL: http://localhost:8585/callback
+  # Where OpenMetadata fetches public keys to verify JWT signatures.
+  # BOTH entries required: Keycloak's JWKS (verifies user id_tokens) and
+  # OM's own JWKS (verifies the tokens OM mints for its ingestion bots).
+  # Dropping the second breaks ingestion while UI login still works.
+  AUTHENTICATION_PUBLIC_KEYS: '[http://localhost:8080/realms/omd/protocol/openid-connect/certs, http://localhost:8585/api/v1/system/config/jwks]'
+  # Which JWT claim becomes the OpenMetadata username ("principal").
+  # Order is significant: the FIRST claim present in the token wins. With
+  # email first, alice@example.com -> principal "alice", and the domain
+  # part is what AUTHORIZER_ENFORCE_PRINCIPAL_DOMAIN checks.
+  AUTHENTICATION_JWT_PRINCIPAL_CLAIMS: '[email, preferred_username, sub]'
+  # Keycloak knowing a user is not enough — OpenMetadata keeps its own user
+  # table. This flag lets OM auto-create a user row on first SSO login.
+  # If false, every new user's login fails silently.
+  AUTHENTICATION_ENABLE_SELF_SIGNUP: "true"
+
+  # --- Authorization (what a logged-in user MAY DO — separate concern from
+  #     authentication, which is proving WHO the user is) ---
+  AUTHORIZER_CLASS_NAME: org.openmetadata.service.security.DefaultAuthorizer
+  AUTHORIZER_REQUEST_FILTER: org.openmetadata.service.security.JwtFilter
+  # Principals (usernames) that get OM admin rights. Keycloak has no say in
+  # this — role mapping here is by username list, not by IdP roles.
+  AUTHORIZER_ADMIN_PRINCIPALS: '[admin, alice]'
+  AUTHORIZER_PRINCIPAL_DOMAIN: example.com
+  # When true, only users whose email domain == AUTHORIZER_PRINCIPAL_DOMAIN
+  # may log in (alice/bob @example.com pass, carol@other.org is rejected).
+  # Keep false while stabilising; flip via .env and use carol to prove it.
+  AUTHORIZER_ENFORCE_PRINCIPAL_DOMAIN: ${ENFORCE_PRINCIPAL_DOMAIN:-false}
+
+  # --- OIDC: pac4j login flow side (browser redirect + /callback exchange).
+  #     The AUTHENTICATION_* block above VALIDATES tokens; this block is what
+  #     OBTAINS them. Confidential mode needs both — with only one of the two
+  #     the stack half-works in maximally confusing ways. ---
+  OIDC_TYPE: custom-oidc
+  OIDC_CLIENT_ID: open-metadata
+  # The server-side secret. Must equal "secret" of the client in
+  # keycloak/realm-export.json. This is the credential OpenMetadata uses to
+  # prove ITS OWN identity to Keycloak during the code-for-token exchange.
+  OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-local-secret}
+  # The "phonebook" URL: issuer + /.well-known/openid-configuration.
+  OIDC_DISCOVERY_URI: http://localhost:8080/realms/omd/.well-known/openid-configuration
+  # openid = "give me an id_token"; email/profile = include those claims.
+  OIDC_SCOPE: openid email profile
+  OIDC_CALLBACK: http://localhost:8585/callback
+  OIDC_SERVER_URL: http://localhost:8585
+  # How the client secret travels in the exchange (POST body vs basic auth).
+  OIDC_CLIENT_AUTH_METHOD: client_secret_post
+  # Signature algorithm for the JWTs. Stay on RS256 — other algorithms do
+  # not behave as documented.
+  OIDC_PREFERRED_JWS: RS256
+  OIDC_USE_NONCE: "true"
+  OIDC_DISABLE_PKCE: "true"
+
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.7.0
+    container_name: keycloak
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_ADMIN_USER:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD:-admin}
+      # Keycloak 25+ wants a full URL here. Pinning it fixes the `iss` claim
+      # to http://localhost:8080 no matter how a request arrives.
+      KC_HOSTNAME: http://localhost:8080
+      KC_HEALTH_ENABLED: "true"
+    # openmetadata-server joins this container's network namespace, so its
+    # ports are published here too (ports must live on the namespace owner).
+    ports:
+      - "8080:8080"
+      - "8585:8585"
+      - "8586:8586"
+    volumes:
+      - ./keycloak:/opt/keycloak/data/import:ro
+    healthcheck:
+      # The Keycloak image ships no curl/wget; use bash's /dev/tcp against the
+      # management port (9000). Grep for UP so we don't pass mid-startup.
+      test:
+        - CMD-SHELL
+        - |
+          exec 3<>/dev/tcp/127.0.0.1/9000
+          printf 'GET /health/ready HTTP/1.1\r\nHost: 127.0.0.1:9000\r\nConnection: close\r\n\r\n' >&3
+          grep -q '"status": "UP"' <&3
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  mysql:
+    image: docker.getcollate.io/openmetadata/db:1.11.7
+    container_name: omd-mysql
+    command: "--sort_buffer_size=10M"
+    environment:
+      MYSQL_ROOT_PASSWORD: password
+    volumes:
+      - db-data:/var/lib/mysql
+    healthcheck:
+      test: mysql --user=root --password=$$MYSQL_ROOT_PASSWORD --silent --execute "use openmetadata_db"
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.11.4
+    container_name: omd-elasticsearch
+    environment:
+      - discovery.type=single-node
+      - ES_JAVA_OPTS=-Xms1024m -Xmx1024m
+      - xpack.security.enabled=false
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: "curl -s http://localhost:9200/_cluster/health?pretty | grep status | grep -qE 'green|yellow' || exit 1"
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  execute-migrate-all:
+    image: docker.getcollate.io/openmetadata/server:1.11.7
+    container_name: omd-migrate
+    command: "./bootstrap/openmetadata-ops.sh migrate"
+    environment: *om-env
+    depends_on:
+      mysql:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+
+  openmetadata-server:
+    image: docker.getcollate.io/openmetadata/server:1.11.7
+    container_name: omd-server
+    environment: *om-env
+    # Share Keycloak's network namespace: inside this container
+    # localhost:8080 IS Keycloak, matching what the browser sees. mysql/
+    # elasticsearch still resolve by service name (keycloak's network).
+    # Note: restart keycloak and omd-server together (`docker compose up -d`),
+    # never keycloak alone — the shared namespace dies with it.
+    network_mode: "service:keycloak"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      execute-migrate-all:
+        condition: service_completed_successfully
+      keycloak:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8586/healthcheck"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+
+volumes:
+  db-data:
+  es-data:

@@ -1,0 +1,62 @@
+{
+  "realm": "omd",
+  "enabled": true,
+  "sslRequired": "none",
+  "registrationAllowed": false,
+  "defaultSignatureAlgorithm": "RS256",
+  "clients": [
+    {
+      "clientId": "open-metadata",
+      "name": "OpenMetadata",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "local-secret",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": false,
+      "redirectUris": ["http://localhost:8585/callback"],
+      "webOrigins": ["http://localhost:8585"],
+      "attributes": {
+        "post.logout.redirect.uris": "http://localhost:8585/*"
+      }
+    }
+  ],
+  "users": [
+    {
+      "username": "alice",
+      "enabled": true,
+      "email": "alice@example.com",
+      "emailVerified": true,
+      "firstName": "Alice",
+      "lastName": "Admin",
+      "credentials": [
+        { "type": "password", "value": "alice-pass", "temporary": false }
+      ]
+    },
+    {
+      "username": "bob",
+      "enabled": true,
+      "email": "bob@example.com",
+      "emailVerified": true,
+      "firstName": "Bob",
+      "lastName": "Regular",
+      "credentials": [
+        { "type": "password", "value": "bob-pass", "temporary": false }
+      ]
+    },
+    {
+      "username": "carol",
+      "enabled": true,
+      "email": "carol@other.org",
+      "emailVerified": true,
+      "firstName": "Carol",
+      "lastName": "WrongDomain",
+      "credentials": [
+        { "type": "password", "value": "carol-pass", "temporary": false }
+      ]
+    }
+  ]
+}

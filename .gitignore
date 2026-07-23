@@ -1,0 +1,19 @@
+# Local overrides — .env.example is the committed template
+.env
+
+# Docker bind-mount leftovers (volumes are named, but just in case)
+docker-volume/
+
+# TLS material if you later do the mkcert/HTTPS variant — never commit keys
+certs/
+*.pem
+*.key
+*.p12
+*.jks
+
+# macOS noise
+.DS_Store
+
+# Editor/IDE
+.idea/
+.vscode/
