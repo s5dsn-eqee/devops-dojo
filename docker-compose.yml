@@ -36,6 +36,28 @@ name: omd-oidc
 # id_token vs access_token: both come back from the exchange. OpenMetadata
 # authenticates users with the ID TOKEN (who you are), not the access token
 # (what you may call). The smoke test therefore grabs .id_token.
+#
+# GROUP-BASED ACCESS (enforced by OPENMETADATA, driven by Keycloak groups):
+# Keycloak authenticates anyone in the realm; what a user MAY DO inside
+# OpenMetadata comes from their Keycloak GROUP memberships. The wiring:
+#   1. Keycloak realm roles are named EXACTLY like OM's built-in roles
+#      (DataConsumer, DataSteward) and granted via groups
+#      (openmetadata-users, openmetadata-stewards).
+#   2. A protocol mapper on the open-metadata client copies the user's
+#      realm roles into a top-level "roles" claim IN THE ID_TOKEN (by
+#      default Keycloak only puts roles in the access_token under
+#      realm_access — OM reads the id_token, top-level "roles", hard-coded
+#      claim name).
+#   3. AUTHORIZER_USE_ROLES_FROM_PROVIDER=true below makes OM match each
+#      claim value BY NAME against its own Role entities on EVERY login —
+#      change a user's groups in Keycloak and their OM permissions follow
+#      at next login. Unknown names in the claim are ignored.
+# Roles shape AUTHORIZATION only — Keycloak still authenticates ANY realm
+# user. The LOGIN gate on the OM side is
+# AUTHENTICATION_ENABLE_SELF_SIGNUP=false: OM refuses users that don't
+# already have a user row (dave). Admin principals are auto-created at
+# startup; everyone else is provisioned by an admin. So: existence of the
+# OM user = may log in; Keycloak groups = what they may do once in.
 # ============================================================================
 
 # Shared env for execute-migrate-all and openmetadata-server.
@@ -93,9 +115,13 @@ x-om-env: &om-env
   # part is what AUTHORIZER_ENFORCE_PRINCIPAL_DOMAIN checks.
   AUTHENTICATION_JWT_PRINCIPAL_CLAIMS: '[email, preferred_username, sub]'
   # Keycloak knowing a user is not enough — OpenMetadata keeps its own user
-  # table. This flag lets OM auto-create a user row on first SSO login.
-  # If false, every new user's login fails silently.
-  AUTHENTICATION_ENABLE_SELF_SIGNUP: "true"
+  # table. true = OM auto-creates a user row on first SSO login (any realm
+  # user can walk in). false = OM's LOGIN GATE: only users that already
+  # exist in OM may log in — admins from AUTHORIZER_ADMIN_PRINCIPALS are
+  # auto-created at startup, everyone else must be provisioned by an admin
+  # (POST /api/v1/users). This is the only user-level OM-side login filter;
+  # role/group-based *login* blocking can only live in the IdP.
+  AUTHENTICATION_ENABLE_SELF_SIGNUP: "false"
 
   # --- Authorization (what a logged-in user MAY DO — separate concern from
   #     authentication, which is proving WHO the user is) ---
@@ -109,6 +135,11 @@ x-om-env: &om-env
   # may log in (alice/bob @example.com pass, carol@other.org is rejected).
   # Keep false while stabilising; flip via .env and use carol to prove it.
   AUTHORIZER_ENFORCE_PRINCIPAL_DOMAIN: ${ENFORCE_PRINCIPAL_DOMAIN:-false}
+  # Map the id_token's "roles" claim (filled by the Keycloak protocol
+  # mapper, see header) onto OM's own Role entities by name, on every
+  # login. This is what turns Keycloak group membership into OM
+  # permissions. See "GROUP-BASED ACCESS" at the top of this file.
+  AUTHORIZER_USE_ROLES_FROM_PROVIDER: "true"
 
   # --- OIDC: pac4j login flow side (browser redirect + /callback exchange).
   #     The AUTHENTICATION_* block above VALIDATES tokens; this block is what

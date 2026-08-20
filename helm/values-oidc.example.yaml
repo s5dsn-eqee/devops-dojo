@@ -1,0 +1,225 @@
+# ============================================================================
+# Reusable values for the openmetadata Helm chart, version 1.11.7
+# (https://artifacthub.io/packages/helm/open-metadata/openmetadata/1.11.7)
+#
+# Replicates the custom-oidc Keycloak setup from docker-compose.yml.
+# Every key below was verified against the chart's values.yaml at the
+# openmetadata-1.11.7 tag. Search for "REPLACE" before deploying.
+#
+# ---------------------------------------------------------------------------
+# PREREQUISITES
+#
+# 1. MySQL + search + Airflow. Either deploy the companion chart:
+#      helm install openmetadata-dependencies open-metadata/openmetadata-dependencies
+#    (deploys MySQL, OpenSearch, Airflow — the defaults below match its
+#    service names), or point database/elasticsearch at your own instances.
+#
+# 2. Secrets (chart reads credentials ONLY via secretRef/secretKey):
+#      kubectl create secret generic mysql-secrets \
+#        --from-literal=openmetadata-mysql-password='REPLACE-db-password'
+#      kubectl create secret generic oidc-secrets \
+#        --from-literal=openmetadata-oidc-client-id='open-metadata' \
+#        --from-literal=openmetadata-oidc-client-secret='REPLACE-client-secret'
+#
+# 3. Keycloak reachable at ONE hostname that resolves identically from the
+#    user's browser AND from inside the OM pod (i.e. through an
+#    Ingress/LoadBalancer, NOT an in-cluster svc name). The `authority` below
+#    must equal the token `iss` claim byte-for-byte. Pin KC_HOSTNAME in
+#    Keycloak to the same URL, and add
+#    https://openmetadata.example.com/callback to the client's redirectUris.
+#
+# INSTALL
+#   helm repo add open-metadata https://helm.open-metadata.org
+#   helm upgrade --install openmetadata open-metadata/openmetadata \
+#     --version 1.11.7 -f values-oidc.example.yaml
+# ============================================================================
+
+# --- Sizing (chart default is 1 replica; OM server is stateless, but session
+#     affinity is not needed — JWTs are validated statelessly) ---
+replicaCount: 1
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 2Gi
+  limits:
+    memory: 2Gi
+
+# --- Ingress for the OpenMetadata UI/API (REPLACE host + TLS) ---
+ingress:
+  enabled: true
+  className: "nginx"
+  annotations: {}
+  hosts:
+    - host: openmetadata.example.com          # REPLACE
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: openmetadata-tls            # REPLACE (e.g. cert-manager)
+      hosts:
+        - openmetadata.example.com
+
+# CUSTOM_OIDC_AUTHENTICATION_PROVIDER_NAME has no dedicated chart value —
+# it only sets the login-button label. NOTE: extraEnvs is TOP-LEVEL.
+extraEnvs:
+  - name: CUSTOM_OIDC_AUTHENTICATION_PROVIDER_NAME
+    value: "KeyCloak"
+
+openmetadata:
+  config:
+    # --- Database (defaults match the openmetadata-dependencies chart;
+    #     REPLACE host/user if you bring your own MySQL) ---
+    database:
+      enabled: true
+      host: mysql                              # svc name from dependencies chart
+      port: 3306
+      driverClass: com.mysql.cj.jdbc.Driver
+      dbScheme: mysql
+      databaseName: openmetadata_db
+      dbParams: "allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC"
+      auth:
+        username: openmetadata_user
+        password:
+          secretRef: mysql-secrets
+          secretKey: openmetadata-mysql-password
+
+    # --- Search (dependencies chart ships OpenSearch, not Elasticsearch;
+    #     compose used ES 8.x — both work, set searchType accordingly) ---
+    elasticsearch:
+      enabled: true
+      host: opensearch                         # svc name from dependencies chart
+      searchType: opensearch
+      port: 9200
+      scheme: http
+      auth:
+        enabled: false
+
+    # ------------------------------------------------------------------
+    # AUTH — same three blocks as docker-compose.yml:
+    #   authorizer      = what a logged-in user MAY DO
+    #   authentication  = validates JWTs on the API (AUTHENTICATION_*)
+    #   oidcConfiguration = pac4j login flow that OBTAINS tokens (OIDC_*)
+    # Confidential client type needs BOTH authentication + oidcConfiguration.
+    #
+    # ACCESS MODEL (mirrors docker-compose.yml; see that file's header):
+    #   - LOGIN:  enableSelfSignup=false -> only users that already exist
+    #     in OM may log in. initialAdmins are auto-created at startup;
+    #     everyone else is provisioned by an admin (POST /api/v1/users —
+    #     no password involved, Keycloak owns credentials).
+    #   - ROLES:  useRolesFromProvider=true -> OM re-syncs each user's
+    #     roles on EVERY login from the id_token's top-level "roles" claim
+    #     (claim name hard-coded). Keycloak side needed for this:
+    #       1. realm roles named EXACTLY like OM Role entities
+    #          (DataConsumer, DataSteward, DomainOnlyAccessRole, ...);
+    #       2. groups grant those roles (LDAP/AD group mappers feed the
+    #          same roles when user federation is in play);
+    #       3. a client protocol mapper (User Realm Role) with
+    #          claim name "roles", multivalued, ADD TO ID TOKEN = ON
+    #          (Keycloak's default puts roles only in the access_token
+    #          under realm_access — OM reads neither).
+    #     UI role edits are overwritten at next login; teams and their
+    #     default roles are OM-side and persist.
+    #   - DOMAINS: give a group DomainOnlyAccessRole and its members see
+    #     only assets of domains they belong to. Domain MEMBERSHIP is the
+    #     one link the token cannot carry — set it in OM (user/team ->
+    #     domain) as part of provisioning. Domain-less assets stay
+    #     visible to everyone.
+    #
+    # WARNING (upgrades of an EXISTING install): OM copies auth config
+    # into the DB on first boot and afterwards READS THE DB, silently
+    # ignoring changed values here (open-metadata/OpenMetadata#31786).
+    # After changing anything in these blocks: delete the
+    # authenticationConfiguration/authorizerConfiguration rows from the
+    # openmetadata_settings table and restart the pods to re-seed.
+    # ------------------------------------------------------------------
+    authorizer:
+      enabled: true
+      className: "org.openmetadata.service.security.DefaultAuthorizer"
+      containerRequestFilter: "org.openmetadata.service.security.JwtFilter"
+      initialAdmins:                           # usernames (email local-part)
+        - "admin"                              # REPLACE with your admins
+      principalDomain: "example.com"           # REPLACE with your email domain
+      # Flip to true to reject logins from other email domains
+      # (or use allowedDomains: [list] for multiple domains).
+      enforcePrincipalDomain: false
+      # Map the id_token's "roles" claim onto OM Role entities BY NAME on
+      # every login (see ACCESS MODEL above for the Keycloak wiring).
+      # Unknown claim values are ignored.
+      useRolesFromProvider: true
+
+    authentication:
+      enabled: true
+      provider: "custom-oidc"
+      clientType: "confidential"
+      responseType: "id_token"
+      # Issuer — realm ROOT, must match token `iss` byte-for-byte. REPLACE.
+      authority: "https://keycloak.example.com/realms/omd"
+      clientId: "open-metadata"
+      callbackUrl: "https://openmetadata.example.com/callback"   # REPLACE
+      # BOTH required: Keycloak JWKS (user tokens) + OM's own JWKS (bot
+      # tokens). Dropping the second breaks ingestion while UI still works.
+      # The second entry is fetched by the OM server itself, so the
+      # in-cluster service URL is fine (and survives ingress outages).
+      publicKeys:
+        - "https://keycloak.example.com/realms/omd/protocol/openid-connect/certs"  # REPLACE
+        - "http://openmetadata:8585/api/v1/system/config/jwks"   # in-cluster svc name
+      # First claim present in the token wins -> email local-part = principal.
+      jwtPrincipalClaims:
+        - "email"
+        - "preferred_username"
+        - "sub"
+      # false = the OM-side LOGIN GATE: a valid Keycloak token is not
+      # enough, the user row must already exist (initialAdmins, or created
+      # by an admin). Symptom to know: an unprovisioned user's login just
+      # 404s on loggedInUser — the UI gives no "ask your admin" hint.
+      # Set true only if any authenticated IdP user should get an account
+      # automatically on first login.
+      enableSelfSignup: false
+
+      oidcConfiguration:
+        enabled: true
+        oidcType: "custom-oidc"
+        clientId:
+          secretRef: oidc-secrets
+          secretKey: openmetadata-oidc-client-id
+        clientSecret:
+          secretRef: oidc-secrets
+          secretKey: openmetadata-oidc-client-secret
+        # issuer + /.well-known/openid-configuration. REPLACE.
+        discoveryUri: "https://keycloak.example.com/realms/omd/.well-known/openid-configuration"
+        scope: "openid email profile"
+        # Browser-facing URLs -> must be the EXTERNAL host. REPLACE both.
+        callbackUrl: "https://openmetadata.example.com/callback"
+        serverUrl: "https://openmetadata.example.com"
+        clientAuthenticationMethod: "client_secret_post"
+        preferredJwsAlgorithm: "RS256"
+        responseType: "code"                   # authorization-code flow
+        useNonce: true
+        # PKCE hardens the code-for-token exchange against code interception.
+        # OM's own default is disablePkce: true; we enable it (false) since
+        # Keycloak accepts PKCE without extra config. To *enforce* it, set the
+        # Keycloak client's Advanced Settings -> PKCE Code Challenge Method = S256.
+        disablePkce: false
+        tokenValidity: "3600"
+        sessionExpiry: "604800"
+
+    # --- JWT keys OM uses to mint tokens for its OWN bots (ingestion etc.)
+    # SECURITY: the chart-default RSA keypair is public in the OM repo.
+    # For anything beyond a demo, generate your own pair, mount it via
+    # extraVolumes from a Secret, and point these paths at the mount:
+    #   openssl genrsa -out private_key.pem 2048
+    #   openssl pkcs8 -topk8 -inform PEM -outform DER -in private_key.pem -out private_key.der -nocrypt
+    #   openssl rsa -in private_key.pem -pubout -outform DER -out public_key.der
+    jwtTokenConfiguration:
+      enabled: true
+      rsapublicKeyFilePath: "./conf/public_key.der"    # REPLACE in prod
+      rsaprivateKeyFilePath: "./conf/private_key.der"  # REPLACE in prod
+      jwtissuer: "openmetadata.example.com"            # REPLACE
+      keyId: "REPLACE-with-any-uuid"
+
+    # --- Airflow for ingestion pipelines (default matches the
+    #     openmetadata-dependencies chart; disable if you don't run it) ---
+    pipelineServiceClientConfig:
+      enabled: true
+      apiEndpoint: http://openmetadata-dependencies-api-server:8080
